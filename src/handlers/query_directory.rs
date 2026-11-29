@@ -81,25 +81,30 @@ pub async fn handle(
     let single_entry = req.flags & QueryDirectoryRequest::FLAG_RETURN_SINGLE_ENTRY != 0;
     // FileIndex and SMB2_INDEX_SPECIFIED are ignored, as MS-SMB2 3.3.5.18
     // allows.
-    let page_limit = if single_entry && requested.is_empty() {
+    let first_query = open.search_state.is_none() || reopen;
+    // The first query sets the pattern. A restart with no new pattern
+    // retains the previous one, as does an ordinary continuation.
+    let pattern = if first_query || (restart && !requested.is_empty()) {
+        if !requested.is_empty() && !is_valid_pattern(&requested) {
+            return HandlerResponse::err(ntstatus::STATUS_OBJECT_NAME_INVALID);
+        }
+        (!requested.is_empty() && requested != "*").then_some(requested.as_str())
+    } else {
+        open.search_state
+            .as_ref()
+            .and_then(|c| c.pattern.as_deref())
+    };
+    // Bound the work per backend call even when many names do not match.
+    // A sparse search should not incur one storage request per candidate.
+    let page_limit = if pattern.is_some() {
+        128
+    } else if single_entry {
         1
     } else {
         (cap / name_offset).clamp(1, 128) as u32
     };
-    let first_query = open.search_state.is_none() || reopen;
-
-    // MS-FSA 2.1.5.6.3: the first query sets the pattern ("*" when empty); a
-    // restart replaces it only with a non-empty one.
-    if first_query || (restart && !requested.is_empty()) {
-        if !requested.is_empty() && !is_valid_pattern(&requested) {
-            return HandlerResponse::err(ntstatus::STATUS_OBJECT_NAME_INVALID);
-        }
-        let pattern = (!requested.is_empty() && requested != "*").then_some(requested);
-        if let Err(status) = start_scan(&mut open, backend.as_ref(), pattern, page_limit).await {
-            return HandlerResponse::err(status);
-        }
-    } else if restart {
-        let pattern = open.search_state.as_ref().and_then(|c| c.pattern.clone());
+    if first_query || restart {
+        let pattern = pattern.map(str::to_owned);
         if let Err(status) = start_scan(&mut open, backend.as_ref(), pattern, page_limit).await {
             return HandlerResponse::err(status);
         }
