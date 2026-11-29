@@ -190,7 +190,7 @@ async fn take_back(
     if open.granted_access & !maximal != 0 {
         drop(open);
         debug!(id, "durable open closed: access no longer granted");
-        close_open(&open_arc, false).await;
+        let _ = close_open(&open_arc, false).await;
         return Err(not_found);
     }
     let limit = server.max_opens_per_connection.load(Ordering::Relaxed);
@@ -220,7 +220,7 @@ async fn take_back(
     let Some((granted, guard)) = open.file.as_ref().and_then(|f| f.reattach(owner)) else {
         drop(open);
         debug!(id, "durable open closed: lease broken");
-        close_open(&open_arc, false).await;
+        let _ = close_open(&open_arc, false).await;
         return Err(not_found);
     };
     open.file_id = file_id;
@@ -244,7 +244,7 @@ async fn take_back(
         };
         drop(guard);
         if let Some(open) = left {
-            close_open(&open, false).await;
+            let _ = close_open(&open, false).await;
         }
         return Err(ntstatus::STATUS_NETWORK_NAME_DELETED);
     }

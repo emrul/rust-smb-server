@@ -65,7 +65,7 @@ pub async fn discard_open(tree: &Arc<RwLock<TreeConnect>>, file_id: FileId) {
     let removed = tree.opens.write().await.remove(&file_id);
     if let Some(open) = removed {
         drop(tree);
-        close_open(&open, false).await;
+        let _ = close_open(&open, false).await;
     } else {
         pipes(&tree).remove(&file_id);
     }

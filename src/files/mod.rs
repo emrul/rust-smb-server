@@ -143,7 +143,7 @@ impl Drop for OpenSlot {
 /// delete-pending file.
 /// With `want_attrs`, returns the file's attributes as they were before the
 /// handle closed. Waits for requests still using the open.
-pub(crate) async fn close_open(open_arc: &Arc<RwLock<Open>>, want_attrs: bool) -> Option<FileInfo> {
+pub(crate) async fn close_open(open_arc: &Arc<RwLock<Open>>, want_attrs: bool) -> crate::SmbResult<Option<FileInfo>> {
     let mut open = open_arc.write().await;
     // Requests waiting on the watch end with STATUS_NOTIFY_CLEANUP before
     // the close reports anything (MS-SMB2 3.3.5.10). CLOSE takes the watch
@@ -155,7 +155,7 @@ pub(crate) async fn close_open(open_arc: &Arc<RwLock<Open>>, want_attrs: bool) -
     let handle = open.handle.take();
     let file = open.file.take();
     if handle.is_none() && file.is_none() {
-        return None;
+        return Ok(None);
     }
     let info = match &handle {
         Some(handle) if want_attrs => handle.stat().await.ok(),
@@ -177,8 +177,8 @@ pub(crate) async fn close_open(open_arc: &Arc<RwLock<Open>>, want_attrs: bool) -
         closing,
         eas_changed,
     )
-    .await;
-    info
+    .await?;
+    Ok(info)
 }
 
 /// Closes the backend handle of an open and takes the open out of its
@@ -198,25 +198,7 @@ pub(crate) async fn finish_close(
     is_directory: bool,
     closing: Closing,
     eas_changed: bool,
-) {
-    // A close reports new contents of the file, new extended attributes
-    // and a change of the named stream the open is on. Deleting on close a
-    // stream not yet marked for deletion counts as a change of the stream.
-    let contents = match closing {
-        Closing::Wrote | Closing::StreamWrote { moved: true } => CONTENT_CHANGED,
-        Closing::StreamWrote { moved: false } => STREAM_BASE_CHANGED,
-        _ => 0,
-    };
-    let filter = contents | if eas_changed { EA_CHANGED } else { 0 };
-    let file_filter = (filter != 0).then_some(filter);
-    let on_stream = file.as_ref().is_some_and(|f| f.stream().is_some());
-    let deletes = delete_on_close && !file.as_ref().is_some_and(FileRef::stream_delete_pending);
-    let stream_changed = on_stream
-        && (deletes
-            || matches!(
-                closing,
-                Closing::StreamWrote { .. } | Closing::StreamResized
-            ));
+) -> crate::SmbResult<()> {
     let share = file.as_ref().map(|f| Arc::clone(f.share()));
     // A directory is checked for entries and marked with no CREATE or
     // rename running, so it is still empty when it becomes delete-pending.
@@ -230,14 +212,34 @@ pub(crate) async fn finish_close(
                 Some(handle) => handle.dir_is_empty().await.unwrap_or(false),
                 None => false,
             });
-    if let Some(handle) = handle
-        && let Err(e) = handle.close().await
-    {
+    let result = match handle {
+        Some(handle) => handle.close().await,
+        None => Ok(()),
+    };
+    if let Err(e) = &result {
         let path = file.as_ref().map(FileRef::path).unwrap_or_default();
-        debug!(error = %e, path = %path, "backend close failed");
+        warn!(error = %e, path = %path, "backend close failed");
     }
+    // A close reports new contents of the file, new extended attributes
+    // and a change of the named stream the open is on. Deleting on close a
+    // stream not yet marked for deletion counts as a change of the stream.
+    let contents = match (closing, result.is_ok()) {
+        (Closing::Wrote | Closing::StreamWrote { moved: true }, true) => CONTENT_CHANGED,
+        (Closing::StreamWrote { moved: false }, true) => STREAM_BASE_CHANGED,
+        _ => 0,
+    };
+    let filter = contents | if eas_changed { EA_CHANGED } else { 0 };
+    let file_filter = (filter != 0).then_some(filter);
+    let on_stream = file.as_ref().is_some_and(|f| f.stream().is_some());
+    let deletes = delete_on_close && !file.as_ref().is_some_and(FileRef::stream_delete_pending);
+    let stream_changed = on_stream
+        && (deletes
+            || result.is_ok() && matches!(
+                closing,
+                Closing::StreamWrote { .. } | Closing::StreamResized
+            ));
     let (Some(file), Some(share)) = (file, &share) else {
-        return;
+        return result;
     };
     // A directory that stays delete-pending, open elsewhere, ends its
     // watches under each of its names, as FileDispositionInformation would.
@@ -297,6 +299,7 @@ pub(crate) async fn finish_close(
             }
         }
     }
+    result
 }
 
 /// Closes every open in `opens`, each on its own task, so one that waits
@@ -325,7 +328,7 @@ pub(crate) async fn end_opens(
                     None => Some(open),
                 };
                 if let Some(open) = open {
-                    close_open(&open, false).await;
+                    let _ = close_open(&open, false).await;
                 }
             })
         })

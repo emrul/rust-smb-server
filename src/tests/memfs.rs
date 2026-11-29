@@ -73,6 +73,8 @@ struct MemInner {
     fail_overwrites: bool,
     /// Handles opened and not yet closed.
     open_handles: usize,
+    /// Injects one failure after a test handle closes.
+    fail_next_close: bool,
     /// Size reported for directories, as a host reports that of its index.
     dir_size: u64,
     /// Attributes other than READONLY and DIRECTORY entries report.
@@ -187,6 +189,10 @@ impl MemFsBackend {
     /// Handles opened and not yet closed.
     pub fn open_handles(&self) -> usize {
         self.inner.lock().unwrap().open_handles
+    }
+
+    pub fn fail_next_close(&self) {
+        self.inner.lock().unwrap().fail_next_close = true;
     }
 
     pub fn with_file(self, path: &str, contents: &[u8]) -> Self {
@@ -851,7 +857,11 @@ impl Handle for MemHandle {
     }
 
     async fn close(self: Box<Self>) -> SmbResult<()> {
-        self.inner.lock().unwrap().open_handles -= 1;
+        let mut inner = self.inner.lock().unwrap();
+        inner.open_handles -= 1;
+        if std::mem::take(&mut inner.fail_next_close) {
+            return Err(SmbError::DiskFull);
+        }
         Ok(())
     }
 

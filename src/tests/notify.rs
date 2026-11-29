@@ -1960,3 +1960,42 @@ async fn a_closing_open_s_watch_is_left_out_of_a_mark() {
     let last = final_of(&mut watcher, waiting).await;
     assert_eq!(status(&last), ntstatus::STATUS_NOTIFY_CLEANUP);
 }
+
+#[tokio::test]
+async fn signed_close_reports_backend_failure_after_successful_write_and_flush() {
+    use crate::proto::messages::FlushRequest;
+
+    let backend = MemFsBackend::new();
+    let server = SmbServer::builder()
+        .listen("127.0.0.1:0".parse().unwrap())
+        .share(Share::new("home", backend.clone()).public())
+        .build()
+        .unwrap();
+    let state = server.state();
+    let mut peer = Peer::new(&state, true).await;
+    let id = hold_open(&mut peer, &state, "draft", 0).await;
+    write(&mut peer, &state, id, b"revision").await;
+    let mut flush = Vec::new();
+    FlushRequest::new(id.persistent, id.volatile)
+        .write_to(&mut flush)
+        .unwrap();
+    assert_eq!(
+        status(&peer.request(&state, Command::Flush, &flush).await.1),
+        0
+    );
+    backend.fail_next_close();
+    let reply = peer
+        .request(&state, Command::Close, &close_body(id))
+        .await
+        .1;
+    assert_eq!(status(&reply), ntstatus::STATUS_DISK_FULL);
+    assert!(verify(&reply, &KEY, SigningAlgo::AesCmac).is_ok());
+    assert_eq!(backend.open_handles(), 0);
+    let retry = peer
+        .request(&state, Command::Close, &close_body(id))
+        .await
+        .1;
+    assert_eq!(status(&retry), ntstatus::STATUS_FILE_CLOSED);
+    let reopened = hold_open(&mut peer, &state, "draft", 0).await;
+    close(&mut peer, &state, reopened).await;
+}

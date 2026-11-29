@@ -719,7 +719,7 @@ impl Stage {
             match opened {
                 Some((handle, _)) if made_without_eas => {
                     let is_directory = file.is_directory();
-                    finish_close(
+                    let _ = finish_close(
                         Some(handle.take()),
                         Some(file),
                         true,
@@ -1257,7 +1257,7 @@ async fn attempt(
     if let Err(status) = set {
         debug!(status, path = %path, "extended attributes of a new file not set");
         let is_directory = info.is_directory;
-        finish_close(
+        let _ = finish_close(
             Some(handle),
             Some(file),
             true,
