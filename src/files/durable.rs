@@ -426,7 +426,7 @@ impl DurableTable {
             let expired = table.upgrade().and_then(|t| t.expire(id, generation));
             if let Some((open, _in_flight)) = expired {
                 debug!(id, "durable open closed: expired");
-                close_open(&open, false).await;
+                let _ = close_open(&open, false).await;
             }
         });
         let mut inner = self.inner();
@@ -700,7 +700,7 @@ impl DurableTable {
 fn spawn_close(open: Arc<RwLock<Open>>, in_flight: InFlight) {
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         runtime.spawn(async move {
-            close_open(&open, false).await;
+            let _ = close_open(&open, false).await;
             drop(in_flight);
         });
     }

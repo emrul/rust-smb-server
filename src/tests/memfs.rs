@@ -29,6 +29,7 @@ struct MemInner {
     read_only: std::collections::HashSet<String>,
     /// Handles opened and not yet closed.
     open_handles: usize,
+    fail_next_close: bool,
 }
 
 impl Default for MemFsBackend {
@@ -49,6 +50,10 @@ impl MemFsBackend {
     /// Handles opened and not yet closed.
     pub fn open_handles(&self) -> usize {
         self.inner.lock().unwrap().open_handles
+    }
+
+    pub fn fail_next_close(&self) {
+        self.inner.lock().unwrap().fail_next_close = true;
     }
 
     pub fn with_file(self, path: &str, contents: &[u8]) -> Self {
@@ -399,7 +404,11 @@ impl Handle for MemHandle {
     }
 
     async fn close(self: Box<Self>) -> SmbResult<()> {
-        self.inner.lock().unwrap().open_handles -= 1;
+        let mut inner = self.inner.lock().unwrap();
+        inner.open_handles -= 1;
+        if std::mem::take(&mut inner.fail_next_close) {
+            return Err(SmbError::DiskFull);
+        }
         Ok(())
     }
 }

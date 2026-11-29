@@ -593,7 +593,7 @@ async fn discard_open(conn: &Arc<Connection>, req_hdr: &Smb2Header, file_id: Fil
     let removed = tree.opens.write().await.remove(&file_id);
     if let Some(open) = removed {
         drop(tree);
-        crate::files::close_open(&open, false).await;
+        let _ = crate::files::close_open(&open, false).await;
     } else {
         handlers::pipes(&tree).remove(&file_id);
     }

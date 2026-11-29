@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::sync::RwLock;
-use tracing::debug;
+use tracing::warn;
 
 use crate::access_mask::{FILE_APPEND_DATA, FILE_WRITE_DATA};
 use crate::backend::{FileInfo, Handle};
@@ -115,7 +115,10 @@ impl Drop for OpenSlot {
 /// delete-pending file.
 /// With `want_attrs`, returns the file's attributes as they were before the
 /// handle closed. Waits for requests still using the open.
-pub(crate) async fn close_open(open_arc: &Arc<RwLock<Open>>, want_attrs: bool) -> Option<FileInfo> {
+pub(crate) async fn close_open(
+    open_arc: &Arc<RwLock<Open>>,
+    want_attrs: bool,
+) -> crate::SmbResult<Option<FileInfo>> {
     let mut open = open_arc.write().await;
     // Requests waiting on the watch end with STATUS_NOTIFY_CLEANUP before
     // the close reports anything (MS-SMB2 3.3.5.10). CLOSE takes the watch
@@ -123,7 +126,9 @@ pub(crate) async fn close_open(open_arc: &Arc<RwLock<Open>>, want_attrs: bool) -
     drop(open.watch.take());
     let closing = Closing::announce(&open, true);
     restore_fixed_times(&open).await;
-    let handle = open.handle.take()?;
+    let Some(handle) = open.handle.take() else {
+        return Ok(None);
+    };
     let info = if want_attrs {
         handle.stat().await.ok()
     } else {
@@ -134,8 +139,8 @@ pub(crate) async fn close_open(open_arc: &Arc<RwLock<Open>>, want_attrs: bool) -
     let delete_on_close = open.delete_on_close;
     let is_directory = open.is_directory;
     drop(open);
-    finish_close(handle, file, delete_on_close, is_directory, closing).await;
-    info
+    finish_close(handle, file, delete_on_close, is_directory, closing).await?;
+    Ok(info)
 }
 
 /// Closes the backend handle of an open and takes the open out of its
@@ -152,8 +157,7 @@ pub(crate) async fn finish_close(
     delete_on_close: bool,
     is_directory: bool,
     closing: Closing,
-) {
-    let wrote = closing == Closing::Wrote;
+) -> crate::SmbResult<()> {
     let share = file.as_ref().map(|f| Arc::clone(f.share()));
     // A directory is checked for entries and marked with no CREATE or
     // rename running, so it is still empty when it becomes delete-pending.
@@ -163,12 +167,14 @@ pub(crate) async fn finish_close(
     };
     let delete_on_close =
         delete_on_close && (!is_directory || handle.dir_is_empty().await.unwrap_or(false));
-    if let Err(e) = handle.close().await {
+    let result = handle.close().await;
+    if let Err(e) = &result {
         let path = file.as_ref().map(FileRef::path).unwrap_or_default();
-        debug!(error = %e, path = %path, "backend close failed");
+        warn!(error = %e, path = %path, "backend close failed");
     }
+    let wrote = closing == Closing::Wrote && result.is_ok();
     let (Some(file), Some(share)) = (file, &share) else {
-        return;
+        return result;
     };
     // A directory that stays delete-pending, open elsewhere, ends its
     // watches under each of its names, as FileDispositionInformation would.
@@ -206,6 +212,7 @@ pub(crate) async fn finish_close(
             }
         }
     }
+    result
 }
 
 /// Closes every open in `opens`, each on its own task, so one that waits
@@ -234,7 +241,7 @@ pub(crate) async fn end_opens(
                     None => Some(open),
                 };
                 if let Some(open) = open {
-                    close_open(&open, false).await;
+                    let _ = close_open(&open, false).await;
                 }
             })
         })

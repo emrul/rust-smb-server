@@ -53,7 +53,14 @@ pub async fn handle(
     };
 
     let want_attrs = req.flags & FLAG_POSTQUERY_ATTRIB != 0;
-    let info = close_open(&open_arc, want_attrs).await;
+    let info = match close_open(&open_arc, want_attrs).await {
+        Ok(info) => info,
+        Err(error) => {
+            let mut response = HandlerResponse::err(error.to_nt_status());
+            response.after_send.push(Box::new(ended));
+            return response;
+        }
+    };
 
     // MS-SMB2 3.3.5.10: without the attributes, Flags and every attribute
     // field are 0.
