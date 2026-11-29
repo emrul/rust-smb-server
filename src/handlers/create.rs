@@ -383,7 +383,11 @@ impl CreateArgs {
         let req = CreateRequest::parse(body).map_err(|_| ntstatus::STATUS_INVALID_PARAMETER)?;
         let tree_arc = lookup_session_tree(conn, hdr).await?;
         let tree = tree_arc.read().await;
-        let tree_access = tree.granted_access;
+        let tree_access = if tree.share.backend.capabilities().is_read_only {
+            tree.granted_access.clamp_to(crate::Access::Read)
+        } else {
+            tree.granted_access
+        };
         let share = Arc::clone(&tree.share);
         drop(tree);
         let owner = match &lookup_session(conn, hdr.session_id)

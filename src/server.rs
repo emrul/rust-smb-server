@@ -460,65 +460,8 @@ pub struct ConfigHandle {
     state: Arc<ServerState>,
 }
 
-/// Generation-specific control for a dynamically registered share.
-#[derive(Clone)]
-pub struct RegisteredShare {
-    config: ConfigHandle,
-    name: String,
-    binding: Weak<ShareBindings>,
-    finished: Arc<tokio::sync::OnceCell<()>>,
-}
-
-impl RegisteredShare {
-    /// Reject new tree connections and operations on this generation immediately.
-    /// Follow with `retire` to disconnect idle handles and await cleanup.
-    pub fn stop_admission(&self) {
-        if let Some(binding) = self.binding.upgrade() {
-            binding.retired.store(true, Ordering::Release);
-        }
-    }
-
-    /// Stop admitting work, disconnect the generation and reserve its name until
-    /// its last request, cached cursor and backend cleanup have drained. Repeated
-    /// calls join the same retirement, including after the first waiter cancels.
-    pub async fn retire(&self) {
-        let reg = self.clone();
-        tokio::spawn(async move {
-            reg.finished.get_or_init(|| reg.drain()).await;
-        })
-        .await
-        .expect("share retirement task panicked");
-    }
-
-    async fn drain(&self) {
-        let Some(binding) = self.binding.upgrade() else {
-            return;
-        };
-        let shares = &self.config.state.shares;
-        let reserved = {
-            let mut slots = shares.by_name.write().await;
-            let slot = slots.get_mut(&self.name);
-            if let Some((_, current)) = slot
-                && current.as_ref().is_some_and(|s| Arc::ptr_eq(s, &binding))
-            {
-                *current = None;
-                true
-            } else {
-                false
-            }
-        };
-        binding.retired.store(true, Ordering::Release);
-        let mut lifetime = binding.lifetime.subscribe();
-        let backend = binding.backend.clone();
-        self.config.close_share_trees(&binding, None).await;
-        drop(binding);
-        let _ = lifetime.changed().await;
-        backend.drain().await;
-        if reserved {
-            shares.by_name.write().await.remove(&self.name);
-        }
-    }
-}
+mod registration;
+pub use registration::RegisteredShare;
 
 impl ConfigHandle {
     /// Add a user, or replace the password of an existing one. Replacing a
