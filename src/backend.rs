@@ -259,6 +259,19 @@ pub trait ShareBackend: Send + Sync + 'static {
     /// replaced: fail with [`SmbError::AccessDenied`].
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()>;
 
+    /// Rename the entry for an open handle. Object-backed filesystems can compare the
+    /// handle with the source entry inside the same transaction that moves it.
+    /// The default preserves the path-based behavior of existing backends.
+    async fn rename_open(
+        &self,
+        _handle: &dyn Handle,
+        from: &SmbPath,
+        to: &SmbPath,
+        replace: bool,
+    ) -> SmbResult<()> {
+        self.rename(from, to, replace).await
+    }
+
     /// Static capabilities. TREE_CONNECT clamps access to read-only when
     /// `is_read_only` is set.
     fn capabilities(&self) -> BackendCapabilities;
@@ -279,7 +292,7 @@ pub trait ShareBackend: Send + Sync + 'static {
 /// client takes the open back, the open expires, or something else closes
 /// it; see the crate docs.
 #[async_trait]
-pub trait Handle: Send + Sync {
+pub trait Handle: std::any::Any + Send + Sync {
     /// Read up to `len` bytes at `offset`. May return fewer.
     async fn read(&self, offset: u64, len: u32) -> SmbResult<bytes::Bytes>;
 
