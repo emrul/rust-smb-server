@@ -362,7 +362,9 @@ pub use files::{
 pub use fs::LocalFsBackend;
 pub use path::SmbPath;
 pub use proto::auth::ntlm::Identity;
-pub use server::{ConfigError, ConfigHandle, ShareMode, ShutdownHandle, SmbServer};
+pub use server::{
+    ConfigError, ConfigHandle, RegisteredShare, ShareMode, ShutdownHandle, SmbServer,
+};
 
 pub mod wire {
     pub use crate::proto::header;

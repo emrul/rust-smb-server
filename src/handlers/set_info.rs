@@ -104,7 +104,9 @@ async fn set(
         }
         _ => return Ok(HandlerResponse::err(ntstatus::STATUS_INVALID_INFO_CLASS)),
     };
-    if open_arc.read().await.granted_access & required != required {
+    if share.backend.capabilities().is_read_only
+        || open_arc.read().await.granted_access & required != required
+    {
         return Ok(HandlerResponse::err(ntstatus::STATUS_ACCESS_DENIED));
     }
     let buffer = req.buffer;

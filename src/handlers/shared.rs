@@ -20,10 +20,20 @@ pub async fn lookup_session_tree(
     let sess_arc = lookup_session(conn, hdr.session_id).await?;
     let sess = sess_arc.read().await;
     let trees = sess.trees.read().await;
-    trees
+    let tree = trees
         .get(&tid)
         .cloned()
-        .ok_or(ntstatus::STATUS_NETWORK_NAME_DELETED)
+        .ok_or(ntstatus::STATUS_NETWORK_NAME_DELETED)?;
+    if tree
+        .read()
+        .await
+        .share
+        .retired
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(ntstatus::STATUS_NETWORK_NAME_DELETED);
+    }
+    Ok(tree)
 }
 
 pub async fn lookup_session(conn: &Arc<Connection>, sid: u64) -> Result<Arc<RwLock<Session>>, u32> {
