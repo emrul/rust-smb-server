@@ -218,6 +218,14 @@ pub struct DirEntry {
     pub info: FileInfo,
 }
 
+/// A batch of matching directory entries, in enumeration order.
+pub struct DirectoryPage {
+    /// Entries to emit. An empty page may still carry a continuation after filtering.
+    pub entries: Vec<DirEntry>,
+    /// Opaque cookie for the next request, or `None` at end of directory.
+    pub next_cookie: Option<u64>,
+}
+
 /// Optional FILETIME values for `set_times`. `None` means "leave unchanged".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FileTimes {
@@ -602,6 +610,27 @@ pub trait Handle: Send + Sync {
     ) -> SmbResult<Vec<DirEntry>> {
         let _ = ea_size;
         self.list_dir(pattern).await
+    }
+
+    /// Lists from the start (cookie zero) or resumes at a returned cookie.
+    /// Paged backends examine at most `limit` underlying entries per call and
+    /// return a different, nonzero continuation cookie whenever more remain.
+    /// Set `ea_size` to include extended attribute sizes in page entries.
+    /// The default adapts existing snapshot backends with one complete batch.
+    async fn list_dir_page(
+        &self,
+        pattern: Option<&str>,
+        cookie: u64,
+        _limit: u32,
+        ea_size: bool,
+    ) -> SmbResult<DirectoryPage> {
+        if cookie != 0 {
+            return Err(crate::SmbError::NotSupported);
+        }
+        Ok(DirectoryPage {
+            entries: self.list_dir_sized(pattern, ea_size).await?,
+            next_cookie: None,
+        })
     }
 
     /// Close the handle. Boxed self lets implementors consume internal state.

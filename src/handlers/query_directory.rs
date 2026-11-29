@@ -6,7 +6,7 @@ use crate::proto::header::Smb2Header;
 use crate::proto::messages::{QueryDirectoryRequest, QueryDirectoryResponse};
 
 use crate::access_mask::{FILE_LIST_DIRECTORY, maximal_access};
-use crate::backend::{DirEntry, FileInfo, OpenIntent, OpenOptions, ShareBackend};
+use crate::backend::{DirEntry, DirectoryPage, FileInfo, Handle, OpenIntent, OpenOptions, ShareBackend};
 use crate::conn::state::{Connection, DirCursor, Open};
 use crate::dispatch::HandlerResponse;
 use crate::handlers::aapl;
@@ -99,6 +99,11 @@ pub async fn handle(
     let single_entry = req.flags & QueryDirectoryRequest::FLAG_RETURN_SINGLE_ENTRY != 0;
     // FileIndex and SMB2_INDEX_SPECIFIED are ignored, as MS-SMB2 3.3.5.18
     // allows.
+    let page_limit = if single_entry && requested.is_empty() {
+        1
+    } else {
+        (cap / name_offset).clamp(1, 128) as u32
+    };
     let first_query = open.search_state.is_none() || reopen;
 
     // MS-FSA 2.1.5.6.3: the first query sets the pattern ("*" when empty); a
@@ -108,12 +113,12 @@ pub async fn handle(
             return HandlerResponse::err(ntstatus::STATUS_OBJECT_NAME_INVALID);
         }
         let pattern = (!requested.is_empty() && requested != "*").then_some(requested);
-        if let Err(status) = start_scan(&mut open, backend.as_ref(), pattern, ea_size).await {
+        if let Err(status) = start_scan(&mut open, backend.as_ref(), pattern, page_limit, ea_size).await {
             return HandlerResponse::err(status);
         }
     } else if restart {
         let pattern = open.search_state.as_mut().and_then(|c| c.pattern.take());
-        if let Err(status) = start_scan(&mut open, backend.as_ref(), pattern, ea_size).await {
+        if let Err(status) = start_scan(&mut open, backend.as_ref(), pattern, page_limit, ea_size).await {
             return HandlerResponse::err(status);
         }
     }
@@ -121,12 +126,23 @@ pub async fn handle(
     let open = &mut *open;
     let dir = open.handle.as_deref();
     let cursor = open.search_state.as_mut().expect("scan started");
-    let page = &cursor.entries[cursor.next..];
+    let Some(dir) = dir else {
+        return HandlerResponse::err(ntstatus::STATUS_FILE_CLOSED);
+    };
+    while cursor.entries.len() == 0 && let Some(cookie) = cursor.next_cookie {
+        let page = match fetch_page(dir, cursor.pattern.as_deref(), cookie, page_limit, cursor.ea_size).await {
+            Ok(page) => page,
+            Err(status) => return HandlerResponse::err(status),
+        };
+        cursor.entries = page.entries.into_iter();
+        cursor.next_cookie = page.next_cookie;
+    }
+    let page = cursor.entries.as_slice();
     let page = &page[..page_len(page, name_offset, cap, single_entry)];
     let finder_data = if finder {
         // An entry alone past the buffer goes back as STATUS_BUFFER_OVERFLOW
         // without its streams.
-        let dir = dir.filter(|_| !matches!(page, [entry] if entry_size(entry, name_offset) > cap));
+        let dir = Some(dir).filter(|_| !matches!(page, [entry] if entry_size(entry, name_offset) > cap));
         let mut peek = streams && cursor.peek_streams;
         let data = aapl::finder_data(dir, page, maximal, &mut peek).await;
         cursor.peek_streams = peek;
@@ -165,12 +181,13 @@ pub async fn handle(
         }
     }
     if status == ntstatus::STATUS_SUCCESS {
-        cursor.next += page.len();
+        let consumed = page.len();
+        if consumed != 0 {
+            let _ = cursor.entries.nth(consumed - 1);
+        }
     }
-    if cursor.next >= cursor.entries.len() {
-        // Exhausted: later queries return STATUS_NO_MORE_FILES.
-        cursor.entries = Vec::new();
-        cursor.next = 0;
+    if cursor.entries.len() == 0 {
+        cursor.entries = Default::default();
     }
     if buf.is_empty() {
         return HandlerResponse::err(if first_query {
@@ -204,15 +221,12 @@ async fn start_scan(
     open: &mut Open,
     backend: &dyn ShareBackend,
     pattern: Option<String>,
+    limit: u32,
     ea_size: bool,
 ) -> Result<(), u32> {
     let handle = open.handle.as_ref().ok_or(ntstatus::STATUS_FILE_CLOSED)?;
-    let listed = handle
-        .list_dir_sized(pattern.as_deref(), ea_size)
-        .await
-        .map_err(|e| e.to_nt_status())?;
-
-    let mut entries = Vec::with_capacity(listed.len() + 2);
+    let page = fetch_page(handle.as_ref(), pattern.as_deref(), 0, limit, ea_size).await?;
+    let mut entries = Vec::with_capacity(page.entries.len() + 2);
     let matcher = pattern.as_deref().map(|p| Pattern::new(p, true));
     let matches = |name: &str| matcher.as_ref().is_none_or(|m| m.matches(name));
     if matches(".") || matches("..") {
@@ -231,19 +245,34 @@ async fn start_scan(
             entries.push(DirEntry { info: parent });
         }
     }
-    entries.extend(
-        listed
-            .into_iter()
-            .filter(|e| e.info.name != "." && e.info.name != ".."),
-    );
+    entries.extend(page.entries);
 
     open.search_state = Some(DirCursor {
-        entries,
-        next: 0,
+        entries: entries.into_iter(),
+        next_cookie: page.next_cookie,
+        ea_size,
         pattern,
         peek_streams: true,
     });
     Ok(())
+}
+
+async fn fetch_page(
+    handle: &dyn Handle,
+    pattern: Option<&str>,
+    cookie: u64,
+    limit: u32,
+    ea_size: bool,
+) -> Result<DirectoryPage, u32> {
+    let mut page = handle
+        .list_dir_page(pattern, cookie, limit, ea_size)
+        .await
+        .map_err(|error| error.to_nt_status())?;
+    if page.next_cookie.is_some_and(|next| next == 0 || next == cookie) {
+        return Err(ntstatus::STATUS_INVALID_PARAMETER);
+    }
+    page.entries.retain(|e| e.info.name != "." && e.info.name != "..");
+    Ok(page)
 }
 
 /// How many of `entries` the next response carries: those that fit in
