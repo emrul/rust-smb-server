@@ -24,6 +24,8 @@ pub async fn lookup_session_tree(
         .get(&tid)
         .cloned()
         .ok_or(ntstatus::STATUS_NETWORK_NAME_DELETED)?;
+    drop(trees);
+    drop(sess);
     if tree
         .read()
         .await
