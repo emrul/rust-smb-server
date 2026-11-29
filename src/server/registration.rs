@@ -22,13 +22,12 @@ impl RegisteredShare {
     /// Stop admitting work, disconnect the generation and reserve its name until
     /// its last request, cached cursor and backend cleanup have drained. Repeated
     /// calls join the same retirement, including after the first waiter cancels.
-    pub async fn retire(&self) {
+    pub async fn retire(&self) -> Result<(), tokio::task::JoinError> {
         let reg = self.clone();
         tokio::spawn(async move {
             reg.finished.get_or_init(|| reg.drain()).await;
         })
         .await
-        .expect("share retirement task panicked");
     }
 
     async fn drain(&self) {
@@ -36,20 +35,19 @@ impl RegisteredShare {
             return;
         };
         let shares = &self.config.state.shares;
+        binding.retired.store(true, Ordering::Release);
         let reserved = {
             let mut slots = shares.by_name.write().await;
             let slot = slots.get_mut(&self.name);
             if let Some((_, current)) = slot
                 && current.as_ref().is_some_and(|s| Arc::ptr_eq(s, &binding))
             {
-                binding.retired.store(true, Ordering::Release);
                 *current = None;
                 true
             } else {
                 false
             }
         };
-        binding.retired.store(true, Ordering::Release);
         let mut lifetime = binding.lifetime.subscribe();
         let backend = binding.backend.clone();
         self.config.close_share_trees(&binding, None).await;
@@ -93,10 +91,10 @@ mod retirement_tests {
         ));
         waiting.abort();
         drop(active);
-        registration.retire().await;
+        registration.retire().await.unwrap();
         let replacement = config.register_share(share()).await.unwrap();
-        registration.retire().await;
+        registration.retire().await.unwrap();
         assert!(server.state.find_share("home").await.is_some());
-        replacement.retire().await;
+        replacement.retire().await.unwrap();
     }
 }
