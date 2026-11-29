@@ -92,6 +92,9 @@ pub async fn handle(
     {
         return HandlerResponse::err(ntstatus::STATUS_BAD_NETWORK_NAME);
     }
+    if share.retired.load(std::sync::atomic::Ordering::Acquire) {
+        return HandlerResponse::err(ntstatus::STATUS_BAD_NETWORK_NAME);
+    }
     let acl = share.acl.read().await;
     let granted = match server.admits(&share, &acl, &caller) {
         Some(a) => a,

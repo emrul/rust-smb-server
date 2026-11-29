@@ -350,6 +350,9 @@ pub trait ShareBackend: Send + Sync + 'static {
         self.rename(from, to, replace).await
     }
 
+    /// Wait for backend cleanup retained beyond the lifetime of protocol handles.
+    async fn drain(&self) {}
+
     /// Static capabilities. TREE_CONNECT clamps access to read-only when
     /// `is_read_only` is set.
     fn capabilities(&self) -> BackendCapabilities;

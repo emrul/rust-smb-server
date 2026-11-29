@@ -79,6 +79,8 @@ impl Caller {
 
 /// Compiled binding for a single share: the per-server-state form of `Share`.
 pub struct ShareBindings {
+    pub(crate) retired: AtomicBool,
+    lifetime: tokio::sync::watch::Sender<()>,
     pub name: String,
     pub backend: Arc<dyn ShareBackend>,
     pub acl: RwLock<ShareAcl>,
@@ -142,6 +144,8 @@ impl ShareBindings {
             extended_attributes: !is_ipc && capabilities.extended_attributes,
             server_side_copy: !is_ipc,
             block_cloning: !is_ipc && capabilities.block_cloning,
+            retired: AtomicBool::new(false),
+            lifetime: tokio::sync::watch::channel(()).0,
             watches,
         })
     }
@@ -168,6 +172,8 @@ impl ShareBindings {
             extended_attributes: share.extended_attributes && capabilities.extended_attributes,
             server_side_copy: share.server_side_copy,
             block_cloning: share.server_side_copy && capabilities.block_cloning,
+            retired: AtomicBool::new(false),
+            lifetime: tokio::sync::watch::channel(()).0,
             watches,
         })
     }
@@ -215,10 +221,12 @@ pub struct ServerUsers {
     pub table: RwLock<HashMap<String, UserCreds>>,
 }
 
+type ShareSlots = HashMap<String, (u64, Option<Arc<ShareBindings>>)>;
+
 pub struct ServerShares {
     /// Each share by its lowercased name, with its place in the order the
     /// shares were added.
-    by_name: RwLock<HashMap<String, (u64, Arc<ShareBindings>)>>,
+    by_name: RwLock<ShareSlots>,
     next_seq: AtomicU64,
 }
 
@@ -226,7 +234,7 @@ impl ServerShares {
     pub fn new(shares: Vec<Arc<ShareBindings>>) -> Self {
         let mut by_name = HashMap::with_capacity(shares.len());
         for (seq, share) in (0..).zip(shares) {
-            by_name.insert(share.name.to_ascii_lowercase(), (seq, share));
+            by_name.insert(share.name.to_ascii_lowercase(), (seq, Some(share)));
         }
         Self {
             next_seq: AtomicU64::new(by_name.len() as u64),
@@ -239,7 +247,7 @@ impl ServerShares {
             .read()
             .await
             .get(&name.to_ascii_lowercase())
-            .map(|(_, share)| Arc::clone(share))
+            .and_then(|(_, share)| share.clone())
     }
 
     /// Adds `share` after every share there is.
@@ -250,16 +258,15 @@ impl ServerShares {
             return Err(ConfigError::DuplicateShare(share.name.clone()));
         }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        by_name.insert(key, (seq, share));
+        by_name.insert(key, (seq, Some(share)));
         Ok(())
     }
 
     pub async fn remove(&self, name: &str) -> Option<Arc<ShareBindings>> {
-        self.by_name
-            .write()
-            .await
-            .remove(&name.to_ascii_lowercase())
-            .map(|(_, share)| share)
+        let key = name.to_ascii_lowercase();
+        let mut slots = self.by_name.write().await;
+        slots.get(&key)?.1.as_ref()?;
+        slots.remove(&key)?.1
     }
 
     pub async fn all(&self) -> Vec<Arc<ShareBindings>> {
@@ -267,15 +274,13 @@ impl ServerShares {
             .read()
             .await
             .values()
-            .map(|(_, share)| Arc::clone(share))
+            .filter_map(|(_, share)| share.clone())
             .collect()
     }
 
     /// Holds the share table for writing, so lookups wait.
     #[cfg(test)]
-    pub(crate) async fn hold(
-        &self,
-    ) -> tokio::sync::RwLockWriteGuard<'_, HashMap<String, (u64, Arc<ShareBindings>)>> {
+    pub(crate) async fn hold(&self) -> tokio::sync::RwLockWriteGuard<'_, ShareSlots> {
         self.by_name.write().await
     }
 
@@ -283,7 +288,7 @@ impl ServerShares {
     pub(crate) async fn all_in_order(&self) -> Vec<Arc<ShareBindings>> {
         let mut shares: Vec<_> = self.by_name.read().await.values().cloned().collect();
         shares.sort_unstable_by_key(|(seq, _)| *seq);
-        shares.into_iter().map(|(_, share)| share).collect()
+        shares.into_iter().filter_map(|(_, share)| share).collect()
     }
 }
 
@@ -455,6 +460,66 @@ pub struct ConfigHandle {
     state: Arc<ServerState>,
 }
 
+/// Generation-specific control for a dynamically registered share.
+#[derive(Clone)]
+pub struct RegisteredShare {
+    config: ConfigHandle,
+    name: String,
+    binding: Weak<ShareBindings>,
+    finished: Arc<tokio::sync::OnceCell<()>>,
+}
+
+impl RegisteredShare {
+    /// Reject new tree connections and operations on this generation immediately.
+    /// Follow with `retire` to disconnect idle handles and await cleanup.
+    pub fn stop_admission(&self) {
+        if let Some(binding) = self.binding.upgrade() {
+            binding.retired.store(true, Ordering::Release);
+        }
+    }
+
+    /// Stop admitting work, disconnect the generation and reserve its name until
+    /// its last request, cached cursor and backend cleanup have drained. Repeated
+    /// calls join the same retirement, including after the first waiter cancels.
+    pub async fn retire(&self) {
+        let reg = self.clone();
+        tokio::spawn(async move {
+            reg.finished.get_or_init(|| reg.drain()).await;
+        })
+        .await
+        .expect("share retirement task panicked");
+    }
+
+    async fn drain(&self) {
+        let Some(binding) = self.binding.upgrade() else {
+            return;
+        };
+        let shares = &self.config.state.shares;
+        let reserved = {
+            let mut slots = shares.by_name.write().await;
+            let slot = slots.get_mut(&self.name);
+            if let Some((_, current)) = slot
+                && current.as_ref().is_some_and(|s| Arc::ptr_eq(s, &binding))
+            {
+                *current = None;
+                true
+            } else {
+                false
+            }
+        };
+        binding.retired.store(true, Ordering::Release);
+        let mut lifetime = binding.lifetime.subscribe();
+        let backend = binding.backend.clone();
+        self.config.close_share_trees(&binding, None).await;
+        drop(binding);
+        let _ = lifetime.changed().await;
+        backend.drain().await;
+        if reserved {
+            shares.by_name.write().await.remove(&self.name);
+        }
+    }
+}
+
 impl ConfigHandle {
     /// Add a user, or replace the password of an existing one. Replacing a
     /// password ends the user's sessions and closes the user's durable
@@ -496,6 +561,11 @@ impl ConfigHandle {
     }
 
     pub async fn add_share(&self, share: Share) -> Result<(), ConfigError> {
+        self.register_share(share).await.map(|_| ())
+    }
+
+    /// Register a fresh binding and return authority to retire exactly that generation.
+    pub async fn register_share(&self, share: Share) -> Result<RegisteredShare, ConfigError> {
         validate_share_name(&share.name)?;
         let is_public = matches!(share.mode, ShareMode::Public | ShareMode::PublicReadOnly);
         if is_public && !share.users.is_empty() {
@@ -512,7 +582,14 @@ impl ConfigHandle {
         }
 
         let binding = ShareBindings::from_share(share);
-        self.state.shares.insert(binding).await
+        let registration = RegisteredShare {
+            config: self.clone(),
+            name: binding.name.to_ascii_lowercase(),
+            binding: Arc::downgrade(&binding),
+            finished: Arc::default(),
+        };
+        self.state.shares.insert(binding).await?;
+        Ok(registration)
     }
 
     pub async fn remove_share(&self, name: &str) -> Result<(), ConfigError> {
