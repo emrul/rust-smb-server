@@ -488,7 +488,9 @@ async fn rename_attempt(
         .as_ref()
         .is_some_and(|entry| file.has_index(entry.file_index))
         && !same_path(&from, to, case_sensitive);
-    drop(open);
+    let Some(handle) = open.handle.as_deref() else {
+        return Renamed::Done(Err(ntstatus::STATUS_FILE_CLOSED));
+    };
     let changes = rename_changes(&from, to, is_directory, replaced, links, case_sensitive);
     let changes: Vec<Change<'_>> = changes
         .iter()
@@ -503,7 +505,11 @@ async fn rename_attempt(
     let expected = share
         .watches
         .expect(&changes, is_directory.then_some(&from));
-    let result = match share.backend.rename(&from, to, rename.replace).await {
+    let result = match share
+        .backend
+        .rename_open(handle, &from, to, rename.replace)
+        .await
+    {
         Ok(()) => {
             share.files.rename_paths(&from, to, case_sensitive);
             if let Some(file) = open_arc.read().await.file.as_ref() {
