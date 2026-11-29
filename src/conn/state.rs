@@ -495,12 +495,10 @@ impl Drop for Open {
     }
 }
 
-/// Iterator state for a directory listing across multiple QUERY_DIRECTORY
-/// calls. We snapshot the entries once and consume them in order; subsequent
-/// calls advance `next` until exhaustion.
+/// Pending entries and backend continuation for one directory open.
 pub struct DirCursor {
-    pub entries: Vec<crate::backend::DirEntry>,
-    pub next: usize,
+    pub entries: std::vec::IntoIter<crate::backend::DirEntry>,
+    pub next_cookie: Option<u64>,
     /// Pattern used for the current listing. RESTART_SCANS and REOPEN re-list
     /// with the request's pattern.
     pub pattern: Option<String>,
