@@ -241,6 +241,9 @@ pub(crate) async fn end_opens(
                     None => Some(open),
                 };
                 if let Some(open) = open {
+                    if let Some(file) = &open.read().await.file {
+                        file.withdraw_read_cache();
+                    }
                     let _ = close_open(&open, false).await;
                 }
             })

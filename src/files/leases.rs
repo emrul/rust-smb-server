@@ -803,6 +803,42 @@ mod tests {
     }
 
     #[test]
+    fn external_read_break_waits_for_create_and_cannot_break_a_reused_key() {
+        let table = Arc::new(LeaseTable::default());
+        let share = share();
+        let (owner, mut rx) = connection();
+        let (file, grant, pending) = leased(&table, &share, 7, "f", &owner, 1).unwrap();
+        assert_eq!(grant.state, LeaseState::R);
+        let invalidate = pending.read_invalidator();
+        invalidate();
+        assert!(rx.try_recv().is_none());
+        drop(pending);
+        let frame = rx.try_recv().unwrap();
+        let (_, body) = Smb2Header::parse(&frame).unwrap();
+        let notice = LeaseBreakNotification::parse(body).unwrap();
+        assert_eq!(
+            (
+                notice.current_lease_state,
+                notice.new_lease_state,
+                notice.flags
+            ),
+            (1, 0, 0)
+        );
+        // Keep the same node alive across the original lease's last close.
+        let keep = open(&share, 7, "f", &owner, None);
+        drop(file);
+        let (_new_file, grant, fresh) = leased(&table, &share, 7, "f", &owner, 1).unwrap();
+        assert_eq!(grant.state, LeaseState::R);
+        let break_new = fresh.read_invalidator();
+        drop(fresh);
+        invalidate();
+        assert!(rx.try_recv().is_none());
+        break_new();
+        assert!(rx.try_recv().is_some());
+        drop(keep);
+    }
+
+    #[test]
     fn a_break_waits_for_the_grant_to_be_sent() {
         let table = Arc::new(LeaseTable::default());
         let s = share();
