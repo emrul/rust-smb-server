@@ -16,6 +16,7 @@ impl RegisteredShare {
     pub fn stop_admission(&self) {
         if let Some(binding) = self.binding.upgrade() {
             binding.retired.store(true, Ordering::Release);
+            binding.files.break_read_leases();
         }
     }
 
@@ -36,6 +37,7 @@ impl RegisteredShare {
         };
         let shares = &self.config.state.shares;
         binding.retired.store(true, Ordering::Release);
+        binding.files.break_read_leases();
         let reserved = {
             let mut slots = shares.by_name.write().await;
             let slot = slots.get_mut(&self.name);

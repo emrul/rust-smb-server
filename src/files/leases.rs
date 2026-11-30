@@ -199,6 +199,16 @@ pub(crate) struct GrantGuard {
 }
 
 impl GrantGuard {
+    pub(super) fn read_invalidator(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let node = Arc::downgrade(&self.node);
+        let (id, serial) = (self.id, self.serial);
+        Arc::new(move || {
+            if let Some(node) = node.upgrade() {
+                node.break_external_read(id, serial);
+            }
+        })
+    }
+
     pub(super) fn new(
         node: Arc<FileNode>,
         id: LeaseId,

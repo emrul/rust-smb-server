@@ -534,6 +534,26 @@ pub trait ShareBackend: Send + Sync + 'static {
     }
 }
 
+/// Backend participation in SMB lease admission for this open.
+pub enum CacheAdmission {
+    /// Use the server's normal lease policy for a private backend.
+    Native,
+    /// Open without granting caching rights.
+    Unavailable,
+    /// The store fences mutations and permits only file read caching.
+    Read(Box<dyn ReadLeaseAdmission>),
+}
+
+/// A storage reservation held from before the CREATE stat through installation of its lease.
+pub trait ReadLeaseAdmission: Send + Sync {
+    /// Retain the returned registration with the open. The callback breaks only
+    /// this lease instance and may be invoked more than once.
+    fn subscribe(
+        self: Box<Self>,
+        invalidate: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> Box<dyn Send + Sync>;
+}
+
 /// A live open file or directory handle.
 ///
 /// One handle per `CREATE`. `close` runs when CLOSE arrives, and when the
@@ -543,6 +563,11 @@ pub trait ShareBackend: Send + Sync + 'static {
 /// it; see the crate docs.
 #[async_trait]
 pub trait Handle: std::any::Any + Send + Sync {
+    /// Begin grant admission before reading metadata for a lease-requesting CREATE.
+    fn cache_admission(&self) -> CacheAdmission {
+        CacheAdmission::Native
+    }
+
     /// Read up to `len` bytes at `offset`. May return fewer.
     async fn read(&self, offset: u64, len: u32) -> SmbResult<bytes::Bytes>;
 
