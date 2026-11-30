@@ -211,6 +211,19 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl FileNode {
+    pub(super) fn break_external_read(&self, id: LeaseId, serial: u64) {
+        let mut notices = Notices::default();
+        {
+            let mut state = self.state();
+            if let Some(at) = state.leases.iter().position(|lease| {
+                lease.id == id && lease.serial == serial && lease.state == LeaseState::R
+            }) {
+                state.start_break(at, LeaseState::NONE, &mut notices);
+            }
+        }
+        drop(notices);
+    }
+
     fn state(&self) -> MutexGuard<'_, FileState> {
         lock(&self.state)
     }
@@ -575,6 +588,22 @@ fn overlaps(a_offset: u64, a_length: u64, b_offset: u64, b_length: u64) -> bool 
 }
 
 impl FileTable {
+    pub(crate) fn break_read_leases(&self) {
+        let nodes: Vec<_> = self.files().values().cloned().collect();
+        for node in nodes {
+            let leases: Vec<_> = node
+                .state()
+                .leases
+                .iter()
+                .filter(|lease| lease.state == LeaseState::R)
+                .map(|lease| (lease.id, lease.serial))
+                .collect();
+            for (id, serial) in leases {
+                node.break_external_read(id, serial);
+            }
+        }
+    }
+
     fn files(&self) -> MutexGuard<'_, HashMap<FileKey, Arc<FileNode>>> {
         lock(&self.files)
     }
@@ -789,10 +818,23 @@ pub(crate) struct FileRef {
     /// The binding of this open's lease, released after the entry leaves
     /// the table.
     lease: Option<LeaseRef>,
+    read_subscription: Option<Box<dyn Send + Sync>>,
     released: bool,
 }
 
 impl FileRef {
+    pub(crate) fn register_read_lease(
+        &mut self,
+        admission: Box<dyn crate::ReadLeaseAdmission>,
+        guard: &GrantGuard,
+    ) {
+        let invalidate = guard.read_invalidator();
+        self.read_subscription = Some(admission.subscribe(invalidate.clone()));
+        if self.share.retired.load(Ordering::Acquire) {
+            invalidate();
+        }
+    }
+
     /// Adds the open `req` describes of the file `info` describes, reached
     /// through `path`, holding the lease it asks for. Fails with
     /// STATUS_DELETE_PENDING or STATUS_SHARING_VIOLATION when the opens
@@ -876,6 +918,7 @@ impl FileRef {
             id,
             lease: None,
             released: false,
+            read_subscription: None,
         };
         Ok((file, wait))
     }

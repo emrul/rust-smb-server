@@ -346,8 +346,9 @@ mod utils;
 mod wildcard;
 
 pub use backend::{
-    BackendCapabilities, DirChange, DirChangeKind, DirEntry, DirWatch, DirectoryPage, FileInfo,
-    FileTimes, Handle, OpenAction, OpenIntent, OpenOptions, ShareBackend, VolumeInfo,
+    BackendCapabilities, CacheAdmission, DirChange, DirChangeKind, DirEntry, DirWatch,
+    DirectoryPage, FileInfo, FileTimes, Handle, OpenAction, OpenIntent, OpenOptions,
+    ReadLeaseAdmission, ShareBackend, VolumeInfo,
 };
 pub use builder::{Access, BuildError, Share, SmbServerBuilder};
 pub use bytes::Bytes;

@@ -806,16 +806,23 @@ async fn attempt(
         },
     };
 
+    let mut admission = if args.lease.is_some() {
+        handle.cache_admission()
+    } else {
+        crate::CacheAdmission::Unavailable
+    };
     // Stat for the response.
     let mut info = match handle.stat().await {
         Ok(i) => i,
         Err(e) => {
+            drop(admission);
             let _ = handle.close().await;
             return fail(e.to_nt_status());
         }
     };
     // MS-FSA 2.1.5.1.2.1: a read-only file cannot be opened for deletion.
     if args.delete_on_close && info.read_only {
+        drop(admission);
         let _ = handle.close().await;
         return fail(ntstatus::STATUS_CANNOT_DELETE);
     }
@@ -837,6 +844,7 @@ async fn attempt(
                     return Step::Wait(wait, Stage::Reserved(Box::new(reserved)));
                 }
                 Err(r) => {
+                    drop(admission);
                     let _ = handle.close().await;
                     return refused(r, Stage::AfterHandleBreak);
                 }
@@ -848,22 +856,32 @@ async fn attempt(
     let mut after_send = None;
     if let (Some(lease), Some(lease_ref)) = (args.lease, lease_ref)
         && !info.is_directory
+        && !matches!(admission, crate::CacheAdmission::Unavailable)
     {
-        match server
-            .leases
-            .grant(lease_ref, &mut file, &lease, GRANTABLE_LEASE)
-        {
+        let limit = match admission {
+            crate::CacheAdmission::Read(_) => LeaseState::R,
+            _ => GRANTABLE_LEASE,
+        };
+        match server.leases.grant(lease_ref, &mut file, &lease, limit) {
             Ok((lease, guard)) => {
+                if let crate::CacheAdmission::Read(admission) =
+                    std::mem::replace(&mut admission, crate::CacheAdmission::Unavailable)
+                    && lease.state == LeaseState::R
+                {
+                    file.register_read_lease(admission, &guard);
+                }
                 granted = Some(lease);
                 after_send = Some(guard);
             }
             Err(status) => {
                 drop(file);
+                drop(admission);
                 let _ = handle.close().await;
                 return fail(status);
             }
         }
     }
+    drop(admission);
     // MS-SMB2 3.3.5.9.6, 3.3.5.9.10: an open asking for a durable handle
     // gets one when its lease caches handles; any other open gets none and
     // no durable context in the response. Anonymous sessions get none,
