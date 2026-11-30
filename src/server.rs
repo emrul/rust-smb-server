@@ -464,6 +464,12 @@ mod registration;
 pub use registration::RegisteredShare;
 
 impl ConfigHandle {
+    /// Whether this server requires signing for authenticated sessions
+    /// independently of the client's signing preference.
+    pub fn requires_signing(&self) -> bool {
+        self.state.auth.settings.require_signing
+    }
+
     /// Add a user, or replace the password of an existing one. Replacing a
     /// password ends the user's sessions and closes the user's durable
     /// opens kept after their session ended.
