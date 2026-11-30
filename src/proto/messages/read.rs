@@ -86,9 +86,20 @@ pub struct ReadResponse {
 }
 
 impl ReadResponse {
+    pub(crate) const FIXED_LEN: usize = 16;
+
     /// Canonical `DataOffset` value when the data buffer immediately follows
     /// the fixed 16-byte response prefix and the SMB2 header (64 + 16 = 80).
     pub const STANDARD_DATA_OFFSET: u8 = 0x50;
+
+    /// Encodes a successful file READ directly after the SMB2 header.
+    pub(crate) fn append_file_data(out: &mut Vec<u8>, data: &[u8]) {
+        out.extend_from_slice(&17u16.to_le_bytes());
+        out.extend_from_slice(&[Self::STANDARD_DATA_OFFSET, 0]);
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&[0; 8]); // DataRemaining and Flags
+        out.extend_from_slice(data);
+    }
 
     pub const fn standard_data_offset() -> u8 {
         Self::STANDARD_DATA_OFFSET
@@ -147,5 +158,8 @@ mod tests {
         let mut buf = Vec::new();
         r.write_to(&mut buf).unwrap();
         assert_eq!(ReadResponse::parse(&buf).unwrap(), r);
+        let mut direct = Vec::new();
+        ReadResponse::append_file_data(&mut direct, &r.data);
+        assert_eq!(direct, buf);
     }
 }

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::proto::header::Smb2Header;
-use crate::proto::messages::{ReadRequest, ReadResponse};
+use crate::proto::messages::ReadRequest;
 
 use crate::access_mask::FILE_READ_DATA;
 use crate::conn::state::Connection;
@@ -61,16 +61,5 @@ pub async fn handle(
     if (bytes.is_empty() && req.length > 0) || bytes.len() < req.minimum_count as usize {
         return HandlerResponse::err(ntstatus::STATUS_END_OF_FILE);
     }
-    let resp = ReadResponse {
-        structure_size: 17,
-        data_offset: ReadResponse::STANDARD_DATA_OFFSET,
-        reserved: 0,
-        data_length: bytes.len() as u32,
-        data_remaining: 0,
-        flags: 0,
-        data: bytes.to_vec(),
-    };
-    let mut buf = Vec::new();
-    resp.write_to(&mut buf).expect("encode");
-    HandlerResponse::ok(buf)
+    HandlerResponse::read(bytes)
 }

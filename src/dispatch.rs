@@ -3,6 +3,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use crate::proto::auth::ntlm::Identity;
 use crate::proto::crypto::encrypt::{is_transform, transform_session_id};
 use crate::proto::crypto::{PreauthIntegrity, SessionCipher, TRANSFORM_HEADER_LEN, sign};
@@ -11,7 +13,7 @@ use crate::proto::header::{
     Command, HeaderTail, SMB2_FLAGS_ASYNC_COMMAND, SMB2_FLAGS_RELATED_OPERATIONS,
     SMB2_FLAGS_SERVER_TO_REDIR, SMB2_FLAGS_SIGNED, SMB2_HEADER_LEN, Smb2Header,
 };
-use crate::proto::messages::{Dialect, ErrorResponse, FileId};
+use crate::proto::messages::{Dialect, ErrorResponse, FileId, ReadResponse};
 use tracing::{Instrument, debug, debug_span, error, warn};
 
 use crate::conn::chain;
@@ -31,6 +33,8 @@ pub struct HandlerResponse {
     /// Bytes after the SMB2 header - the body. The handler owns body
     /// construction.
     pub body: Vec<u8>,
+    /// File data to encode directly into the outgoing message.
+    pub(crate) read_payload: Option<Bytes>,
     /// NTSTATUS for the response header.
     pub status: u32,
     /// Optional override for `tree_id` on the response header (e.g.
@@ -55,6 +59,7 @@ impl HandlerResponse {
     pub fn ok(body: Vec<u8>) -> Self {
         Self {
             body,
+            read_payload: None,
             status: ntstatus::STATUS_SUCCESS,
             override_tree_id: None,
             override_session_id: None,
@@ -64,12 +69,20 @@ impl HandlerResponse {
         }
     }
 
+    pub(crate) fn read(payload: Bytes) -> Self {
+        Self {
+            read_payload: Some(payload),
+            ..Self::ok(Vec::new())
+        }
+    }
+
     pub fn err(status: u32) -> Self {
         let er = ErrorResponse::status(status);
         let mut buf = Vec::new();
         er.write_to(&mut buf).expect("error response encodes");
         Self {
             body: buf,
+            read_payload: None,
             status,
             override_tree_id: None,
             override_session_id: None,
@@ -711,7 +724,18 @@ fn grant_credits(conn: &Connection, req_hdr: &Smb2Header) -> u16 {
 
 /// Joins compound responses into one frame. Each response but the last is
 /// padded to 8 bytes and signed over its padding (MS-SMB2 3.1.4.1).
-async fn stitch_responses(conn: &Connection, responses: Vec<Reply>) -> Vec<u8> {
+async fn stitch_responses(conn: &Connection, mut responses: Vec<Reply>) -> Vec<u8> {
+    if responses.len() == 1 {
+        let mut reply = responses.pop().expect("one reply");
+        if let Some(key) = reply.signing_key {
+            let algo = *conn.signing_algo.read().await;
+            if let Err(e) = sign(&mut reply.bytes, &key, algo) {
+                error!(error = %e, "failed to sign response");
+            }
+        }
+        return reply.bytes;
+    }
+
     let mut out = Vec::new();
     let mut signed = Vec::with_capacity(responses.len());
     let response_count = responses.len();
@@ -1122,7 +1146,9 @@ async fn verify_request_signature(
 }
 
 /// Build the final on-the-wire bytes: header + body, granting `granted`
-/// credits, with signing applied when the session has a key.
+/// credits, returning the signing key to use after the frame is assembled.
+/// Also signs handshake messages here so the preauth accumulator sees the
+/// same header and signature as before frame assembly.
 /// `request_session` is used when LOGOFF has already removed the session
 /// from the table. Returns the bytes and the signing key used.
 async fn build_response_bytes(
@@ -1164,7 +1190,6 @@ async fn build_response_bytes(
         req_hdr.command == Command::SessionSetup && handler_resp.status == ntstatus::STATUS_SUCCESS;
     let mut should_sign = false;
     let mut key = [0u8; 16];
-    let algo = *conn.signing_algo.read().await;
     if !handler_resp.skip_signing
         && hdr.session_id != 0
         && (request_was_signed || is_session_setup_success)
@@ -1189,15 +1214,24 @@ async fn build_response_bytes(
     } else {
         hdr.flags &= !SMB2_FLAGS_SIGNED;
     }
-    let mut out = Vec::with_capacity(SMB2_HEADER_LEN + handler_resp.body.len());
+    let body_len = match &handler_resp.read_payload {
+        Some(payload) => ReadResponse::FIXED_LEN + payload.len(),
+        None => handler_resp.body.len(),
+    };
+    let mut out = Vec::with_capacity(SMB2_HEADER_LEN + body_len);
     if let Err(e) = hdr.write(&mut out) {
         error!(error = %e, "failed to encode response header");
         return (Vec::new(), None);
     }
-    out.extend_from_slice(&handler_resp.body);
-
-    if should_sign && let Err(e) = sign(&mut out, &key, algo) {
-        error!(error = %e, "failed to sign response");
+    match handler_resp.read_payload {
+        Some(payload) => ReadResponse::append_file_data(&mut out, &payload),
+        None => out.extend_from_slice(&handler_resp.body),
+    }
+    if should_sign && matches!(req_hdr.command, Command::Negotiate | Command::SessionSetup) {
+        let algo = *conn.signing_algo.read().await;
+        if let Err(e) = sign(&mut out, &key, algo) {
+            error!(error = %e, "failed to sign handshake response");
+        }
     }
     (out, should_sign.then_some(key))
 }
@@ -1299,7 +1333,7 @@ mod tests {
     use crate::conn::state::{Session, TreeConnect};
     use crate::proto::crypto::{SigningAlgo, verify};
     use crate::proto::messages::{
-        CloseRequest, CreateRequest, Dialect, FileId, LogoffRequest, QueryInfoRequest,
+        CloseRequest, CreateRequest, Dialect, FileId, LogoffRequest, QueryInfoRequest, ReadRequest,
     };
     use crate::tests::memfs::MemFsBackend;
     use crate::{Access, Share, SmbServer};
@@ -1388,9 +1422,8 @@ mod tests {
         frame
     }
 
-    /// CREATE f.txt, then related QUERY_INFO and CLOSE on the new FileId.
-    /// The QUERY_INFO response, 76 bytes, is padded in the compound.
-    fn create_query_close() -> Vec<u8> {
+    /// CREATE f.txt, then related QUERY_INFO, READ, and CLOSE on the new FileId.
+    fn create_query_read_close() -> Vec<u8> {
         let name = crate::utils::utf16le("f.txt");
         let mut create = Vec::new();
         CreateRequest {
@@ -1430,6 +1463,23 @@ mod tests {
         }
         .write_to(&mut query)
         .expect("query");
+        let mut read = Vec::new();
+        ReadRequest {
+            structure_size: 49,
+            padding: 0,
+            flags: 0,
+            length: 4,
+            offset: 0,
+            file_id: RELATED_FILE_ID,
+            minimum_count: 4,
+            channel: 0,
+            remaining_bytes: 0,
+            read_channel_info_offset: 0,
+            read_channel_info_length: 0,
+            buffer: vec![0],
+        }
+        .write_to(&mut read)
+        .expect("read");
         let mut close = Vec::new();
         CloseRequest {
             structure_size: 24,
@@ -1442,6 +1492,7 @@ mod tests {
         signed_compound(&[
             (Command::Create, create),
             (Command::QueryInfo, query),
+            (Command::Read, read),
             (Command::Close, close),
         ])
     }
@@ -1464,18 +1515,18 @@ mod tests {
     #[tokio::test]
     async fn signed_related_compound_requests_are_accepted() {
         let (state, conn) = signed_session().await;
-        let frame = dispatch_frame(&state, &conn, &create_query_close())
+        let frame = dispatch_frame(&state, &conn, &create_query_read_close())
             .await
             .expect("response")
             .bytes;
         let statuses: Vec<u32> = split_responses(&frame).iter().map(|r| r.0).collect();
-        assert_eq!(statuses, [ntstatus::STATUS_SUCCESS; 3]);
+        assert_eq!(statuses, [ntstatus::STATUS_SUCCESS; 4]);
     }
 
     #[tokio::test]
     async fn compound_responses_are_signed_over_their_padding() {
         let (state, conn) = signed_session().await;
-        let frame = dispatch_frame(&state, &conn, &create_query_close())
+        let frame = dispatch_frame(&state, &conn, &create_query_read_close())
             .await
             .expect("response")
             .bytes;
@@ -1485,6 +1536,13 @@ mod tests {
                 verify(response, &KEY, SigningAlgo::AesCmac).is_ok(),
                 "response {index} signature"
             );
+            let (header, body) = Smb2Header::parse(response).expect("SMB2 header");
+            if header.command == Command::Read {
+                let read = ReadResponse::parse(body).expect("read response");
+                assert_eq!(read.data_offset, ReadResponse::STANDARD_DATA_OFFSET);
+                assert_eq!(read.data, b"data");
+                assert_eq!(&response[84..], &[0; 4]);
+            }
         }
     }
 
