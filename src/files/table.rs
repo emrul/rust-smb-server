@@ -1020,8 +1020,13 @@ pub(crate) struct FileRef {
     /// The binding of this open's lease, released after the entry leaves
     /// the table.
     lease: Option<LeaseRef>,
-    read_subscription: Option<Box<dyn Send + Sync>>,
+    read_subscription: Option<ReadSubscription>,
     released: bool,
+}
+
+struct ReadSubscription {
+    _registration: Box<dyn Send + Sync>,
+    invalidate: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl FileRef {
@@ -1031,9 +1036,18 @@ impl FileRef {
         guard: &GrantGuard,
     ) {
         let invalidate = guard.read_invalidator();
-        self.read_subscription = Some(admission.subscribe(invalidate.clone()));
+        self.read_subscription = Some(ReadSubscription {
+            _registration: admission.subscribe(invalidate.clone()),
+            invalidate: invalidate.clone(),
+        });
         if self.share.retired.load(Ordering::Acquire) {
             invalidate();
+        }
+    }
+
+    pub(crate) fn withdraw_read_cache(&self) {
+        if let Some(subscription) = &self.read_subscription {
+            (subscription.invalidate)();
         }
     }
 
