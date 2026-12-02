@@ -656,20 +656,43 @@ pub trait Handle: std::any::Any + Send + Sync {
     /// Lists from the start (cookie zero) or resumes at a returned cookie.
     /// Paged backends examine at most `limit` underlying entries per call and
     /// return a different, nonzero continuation cookie whenever more remain.
-    /// Set `ea_size` to include extended attribute sizes in page entries.
     /// The default adapts existing snapshot backends with one complete batch.
     async fn list_dir_page(
         &self,
         pattern: Option<&str>,
         cookie: u64,
         _limit: u32,
-        ea_size: bool,
     ) -> SmbResult<DirectoryPage> {
         if cookie != 0 {
             return Err(crate::SmbError::NotSupported);
         }
         Ok(DirectoryPage {
-            entries: self.list_dir_sized(pattern, ea_size).await?,
+            entries: self.list_dir_sized(pattern, false).await?,
+            next_cookie: None,
+        })
+    }
+
+    /// Lists a page with extended attribute sizes when requested.
+    ///
+    /// The default preserves backend pagination for queries without
+    /// extended attribute sizes and uses the full sized listing otherwise.
+    /// A backend that supports both pagination and extended attributes can
+    /// override this method to return sizes one page at a time.
+    async fn list_dir_page_sized(
+        &self,
+        pattern: Option<&str>,
+        cookie: u64,
+        limit: u32,
+        ea_size: bool,
+    ) -> SmbResult<DirectoryPage> {
+        if !ea_size {
+            return self.list_dir_page(pattern, cookie, limit).await;
+        }
+        if cookie != 0 {
+            return Err(crate::SmbError::NotSupported);
+        }
+        Ok(DirectoryPage {
+            entries: self.list_dir_sized(pattern, true).await?,
             next_cookie: None,
         })
     }

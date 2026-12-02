@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::sync::RwLock;
-use tracing::debug;
+use tracing::warn;
 
 use crate::access_mask::{FILE_APPEND_DATA, FILE_WRITE_DATA};
 use crate::backend::{FileInfo, Handle};
@@ -143,7 +143,10 @@ impl Drop for OpenSlot {
 /// delete-pending file.
 /// With `want_attrs`, returns the file's attributes as they were before the
 /// handle closed. Waits for requests still using the open.
-pub(crate) async fn close_open(open_arc: &Arc<RwLock<Open>>, want_attrs: bool) -> crate::SmbResult<Option<FileInfo>> {
+pub(crate) async fn close_open(
+    open_arc: &Arc<RwLock<Open>>,
+    want_attrs: bool,
+) -> crate::SmbResult<Option<FileInfo>> {
     let mut open = open_arc.write().await;
     // Requests waiting on the watch end with STATUS_NOTIFY_CLEANUP before
     // the close reports anything (MS-SMB2 3.3.5.10). CLOSE takes the watch
@@ -234,10 +237,11 @@ pub(crate) async fn finish_close(
     let deletes = delete_on_close && !file.as_ref().is_some_and(FileRef::stream_delete_pending);
     let stream_changed = on_stream
         && (deletes
-            || result.is_ok() && matches!(
-                closing,
-                Closing::StreamWrote { .. } | Closing::StreamResized
-            ));
+            || result.is_ok()
+                && matches!(
+                    closing,
+                    Closing::StreamWrote { .. } | Closing::StreamResized
+                ));
     let (Some(file), Some(share)) = (file, &share) else {
         return result;
     };

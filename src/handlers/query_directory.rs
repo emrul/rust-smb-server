@@ -6,7 +6,9 @@ use crate::proto::header::Smb2Header;
 use crate::proto::messages::{QueryDirectoryRequest, QueryDirectoryResponse};
 
 use crate::access_mask::{FILE_LIST_DIRECTORY, maximal_access};
-use crate::backend::{DirEntry, DirectoryPage, FileInfo, Handle, OpenIntent, OpenOptions, ShareBackend};
+use crate::backend::{
+    DirEntry, DirectoryPage, FileInfo, Handle, OpenIntent, OpenOptions, ShareBackend,
+};
 use crate::conn::state::{Connection, DirCursor, Open};
 use crate::dispatch::HandlerResponse;
 use crate::handlers::aapl;
@@ -108,7 +110,9 @@ pub async fn handle(
         }
         (!requested.is_empty() && requested != "*").then_some(requested.as_str())
     } else {
-        open.search_state.as_ref().and_then(|c| c.pattern.as_deref())
+        open.search_state
+            .as_ref()
+            .and_then(|c| c.pattern.as_deref())
     };
     // A sparse search should not incur one storage request per candidate.
     let page_limit = if pattern.is_some() {
@@ -120,7 +124,9 @@ pub async fn handle(
     };
     if first_query || restart {
         let pattern = pattern.map(str::to_owned);
-        if let Err(status) = start_scan(&mut open, backend.as_ref(), pattern, page_limit, ea_size).await {
+        if let Err(status) =
+            start_scan(&mut open, backend.as_ref(), pattern, page_limit, ea_size).await
+        {
             return HandlerResponse::err(status);
         }
     }
@@ -131,8 +137,18 @@ pub async fn handle(
     let Some(dir) = dir else {
         return HandlerResponse::err(ntstatus::STATUS_FILE_CLOSED);
     };
-    while cursor.entries.len() == 0 && let Some(cookie) = cursor.next_cookie {
-        let page = match fetch_page(dir, cursor.pattern.as_deref(), cookie, page_limit, cursor.ea_size).await {
+    while cursor.entries.len() == 0
+        && let Some(cookie) = cursor.next_cookie
+    {
+        let page = match fetch_page(
+            dir,
+            cursor.pattern.as_deref(),
+            cookie,
+            page_limit,
+            cursor.ea_size,
+        )
+        .await
+        {
             Ok(page) => page,
             Err(status) => return HandlerResponse::err(status),
         };
@@ -144,7 +160,8 @@ pub async fn handle(
     let finder_data = if finder {
         // An entry alone past the buffer goes back as STATUS_BUFFER_OVERFLOW
         // without its streams.
-        let dir = Some(dir).filter(|_| !matches!(page, [entry] if entry_size(entry, name_offset) > cap));
+        let dir =
+            Some(dir).filter(|_| !matches!(page, [entry] if entry_size(entry, name_offset) > cap));
         let mut peek = streams && cursor.peek_streams;
         let data = aapl::finder_data(dir, page, maximal, &mut peek).await;
         cursor.peek_streams = peek;
@@ -267,13 +284,17 @@ async fn fetch_page(
     ea_size: bool,
 ) -> Result<DirectoryPage, u32> {
     let mut page = handle
-        .list_dir_page(pattern, cookie, limit, ea_size)
+        .list_dir_page_sized(pattern, cookie, limit, ea_size)
         .await
         .map_err(|error| error.to_nt_status())?;
-    if page.next_cookie.is_some_and(|next| next == 0 || next == cookie) {
+    if page
+        .next_cookie
+        .is_some_and(|next| next == 0 || next == cookie)
+    {
         return Err(ntstatus::STATUS_INVALID_PARAMETER);
     }
-    page.entries.retain(|e| e.info.name != "." && e.info.name != "..");
+    page.entries
+        .retain(|e| e.info.name != "." && e.info.name != "..");
     Ok(page)
 }
 
